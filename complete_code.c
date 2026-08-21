@@ -7,6 +7,7 @@
 #include <string.h>
 #include "inc/hw_ints.h"
 #include "inc/hw_memmap.h"
+#include "inc/hw_can.h"
 #include "driverlib/flash.h"
 #include "driverlib/gpio.h"
 #include "driverlib/interrupt.h"
@@ -14,6 +15,7 @@
 #include "driverlib/rom_map.h"
 #include "driverlib/sysctl.h"
 #include "driverlib/systick.h"
+#include "driverlib/can.h"
 #include "drivers/pinout.h"
 #include "lwip/tcp.h"
 #include "utils/lwiplib.h"
@@ -43,6 +45,25 @@
 #define SYSTICKMS               (1000 / SYSTICKHZ)
 #define SYSTICK_INT_PRIORITY    0x80
 #define ETHERNET_INT_PRIORITY   0xC0
+
+#define NMS_CAN_ID              0x220U
+#define NMS_CAN_MSG_OBJ         21U
+#define NMS_PKT_TYPE           0x01U
+#define NMS_TOTAL_FRAGMENTS    64U
+#define NMS_PAYLOAD_SIZE       384U
+#define NMS_FRAGMENT_SIZE      6U
+
+uint8_t NMS_can_rx_data[8];
+volatile uint8_t NMS_can_frame_count;
+volatile uint8_t NMS_packet_count;
+volatile uint8_t NMS_packet_ready;
+volatile uint8_t NMS_payload[NMS_PAYLOAD_SIZE];
+volatile uint8_t NMS_rx_active = 0U;
+volatile uint8_t NMS_seq_total = 0U;
+volatile uint64_t NMS_received_mask = 0U;
+volatile uint16_t NMS_payload_len = 0U;
+
+tCANMsgObject NMS_CAN_rxMsg;
 
 uint32_t g_ui32SysClock;
 uint32_t IP_Addr = 0;
@@ -76,6 +97,30 @@ bool train_taken_over_received = 0;
 
 /*extern */struct netif g_sNetIF;
 
+uint16_t CRC16_Modbus(const uint8_t *buf, uint16_t len)
+{
+    uint16_t crc = 0xFFFFU;
+    uint16_t i;
+    uint8_t j;
+
+    for(i = 0U; i < len; i++)
+    {
+        crc ^= buf[i];
+        for(j = 0U; j < 8U; j++)
+        {
+            if(crc & 0x0001U)
+            {
+                crc = (crc >> 1U) ^ 0xA001U;
+            }
+            else
+            {
+                crc >>= 1U;
+            }
+        }
+    }
+    return crc;
+}
+
 //UART7 Tx Function
 void UART7Send(char *p)
 {
@@ -97,11 +142,9 @@ void SysTickIntHandler(void)
 void lwIPHostTimerHandler(void)
 {
     uint32_t New_IP_Addr = lwIPLocalIPAddrGet();
-
     if(New_IP_Addr != IP_Addr)
     {
         IP_Addr = New_IP_Addr;
-
         if(New_IP_Addr == 0xffffffff)
         {
             UART7Send("Waiting for link.\n");
@@ -114,11 +157,7 @@ void lwIPHostTimerHandler(void)
         {
             char pcBuf[32];
             UART7Send("IP Address: ");
-            usprintf(pcBuf, "%d.%d.%d.%d\n",
-                     New_IP_Addr & 0xff,
-                     (New_IP_Addr >>  8) & 0xff,
-                     (New_IP_Addr >> 16) & 0xff,
-                     (New_IP_Addr >> 24) & 0xff);
+            usprintf(pcBuf, "%d.%d.%d.%d\n", New_IP_Addr & 0xff, (New_IP_Addr >>  8) & 0xff, (New_IP_Addr >> 16) & 0xff, (New_IP_Addr >> 24) & 0xff);
             UART7Send(pcBuf);
             UART7Send("Ready.\n");
         }
@@ -202,10 +241,7 @@ void TCP_Transmit(uint8_t *data, uint16_t len)
     if(!g_bConnected || g_pClientPCB == NULL)
         return;
 
-    err = tcp_write(g_pClientPCB,
-                    data,
-                    len,
-                    TCP_WRITE_FLAG_COPY);
+    err = tcp_write(g_pClientPCB, data, len, TCP_WRITE_FLAG_COPY);
 
     if(err == ERR_OK)
     {
@@ -241,91 +277,72 @@ static void HandleParsedPdiMessage(const PDI_Message_t *rx)
     switch(rx->msgType)
     {
     case MSG_CMD_PDI_VERSION_CHECK:
-        usprintf(buf, "PDI: 0x0101 CmdVersionCheck, ver=0x%02X, Rp=0x%04X\r\n",
-                 rx->versionCheckCmd.pdiVersionPrimary,
-                 rx->versionCheckCmd.primaryRandomNumberRp);
+        usprintf(buf, "PDI: 0x0101 CmdVersionCheck, ver=0x%02X, Rp=0x%04X\r\n", rx->versionCheckCmd.pdiVersionPrimary, rx->versionCheckCmd.primaryRandomNumberRp);
         UART7Send(buf);
         break;
 
     case MSG_PDI_VERSION_CHECK:
-        usprintf(buf, "PDI: 0x0102 VersionCheck, result=0x%02X, ver=0x%02X\r\n",
-                 rx->versionCheck.resultPdiVersionCheck,
-                 rx->versionCheck.pdiVersionSecondary);
+        usprintf(buf, "PDI: 0x0102 VersionCheck, result=0x%02X, ver=0x%02X\r\n", rx->versionCheck.resultPdiVersionCheck, rx->versionCheck.pdiVersionSecondary);
         UART7Send(buf);
         break;
 
     case MSG_HEART_BEAT:
-        usprintf(buf, "PDI: 0x0103 HeartBeat, frame=%lu, seq=%u\r\n",
-                 (unsigned long)rx->heartBeat.frameNumber,
-                 rx->heartBeat.seqNumber);
+        usprintf(buf, "PDI: 0x0103 HeartBeat, frame=%lu, seq=%u\r\n", (unsigned long)rx->heartBeat.frameNumber, rx->heartBeat.seqNumber);
         UART7Send(buf);
         break;
 
     case MSG_TRAIN_HANDOVER_REQUEST:
-        usprintf(buf, "PDI: 0x0104 TrainHandoverReq, borderTag=0x%04X, MAsections=%u\r\n",
-                 rx->trainHandoverReq.borderRfidTag,
-                 rx->trainHandoverReq.maFromBorderTagSections);
+        usprintf(buf, "PDI: 0x0104 TrainHandoverReq, borderTag=0x%04X, MAsections=%u\r\n", rx->trainHandoverReq.borderRfidTag, rx->trainHandoverReq.maFromBorderTagSections);
         UART7Send(buf);
         break;
 
     case MSG_TRAIN_RRI:
-        usprintf(buf, "PDI: 0x0105 TrainRRI, borderRfid=0x%04X, refProfileId=0x%02X, payloadLen=%lu\r\n",
-                 rx->trainRRI.borderRfid,
-                 rx->trainRRI.refProfileId);
+        usprintf(buf, "PDI: 0x0105 TrainRRI, borderRfid=0x%04X, refProfileId=0x%02X, payloadLen=%lu\r\n", rx->trainRRI.borderRfid, rx->trainRRI.refProfileId);
         UART7Send(buf);
         break;
 
     case MSG_TRAIN_TAKEN_OVER:
-        usprintf(buf, "PDI: 0x0106 TrainTakenOver, onboardId=%lu\r\n",
-                 (unsigned long)rx->trainTakenOver.onboardKavachId);
+        usprintf(buf, "PDI: 0x0106 TrainTakenOver, onboardId=%lu\r\n", (unsigned long)rx->trainTakenOver.onboardKavachId);
         UART7Send(buf);
         break;
 
     case MSG_TRAIN_HANDOVER_CANCELLATION:
-        usprintf(buf, "PDI: 0x0107 TrainHandoverCancel, onboardId=%lu\r\n",
-                 (unsigned long)rx->trainHandoverCancel.onboardKavachId);
+        usprintf(buf, "PDI: 0x0107 TrainHandoverCancel, onboardId=%lu\r\n", (unsigned long)rx->trainHandoverCancel.onboardKavachId);
         UART7Send(buf);
         break;
 
     case MSG_TRAIN_LENGTH_INFORMATION:
-        usprintf(buf, "PDI: 0x0108 TrainLengthInfo, status=0x%02X\r\n",
-                 rx->trainLengthInfo.trainLengthInfoStatus);
+        usprintf(buf, "PDI: 0x0108 TrainLengthInfo, status=0x%02X\r\n", rx->trainLengthInfo.trainLengthInfoStatus);
         UART7Send(buf);
         break;
 
     case MSG_TRAIN_LENGTH_ACK:
-        usprintf(buf, "PDI: 0x0109 TrainLengthAck, status=0x%02X\r\n",
-                 rx->trainLengthAck.trainLengthInformation);
+        usprintf(buf, "PDI: 0x0109 TrainLengthAck, status=0x%02X\r\n", rx->trainLengthAck.trainLengthInformation);
         UART7Send(buf);
         break;
 
     case MSG_TSL_ROUTE_REQUEST:
-        usprintf(buf, "PDI: 0x010A TslRouteReq, tslRouteId=0x%02X\r\n",
-                 rx->tslRouteReq.tslRouteId);
+        usprintf(buf, "PDI: 0x010A TslRouteReq, tslRouteId=0x%02X\r\n", rx->tslRouteReq.tslRouteId);
         UART7Send(buf);
         break;
 
     case MSG_TSL_INFORMATION:
-        usprintf(buf, "PDI: 0x010B TslInfo, reply=0x%02X\r\n",
-                 rx->tslInfo.tslRouteRequestReply);
+        usprintf(buf, "PDI: 0x010B TslInfo, reply=0x%02X\r\n", rx->tslInfo.tslRouteRequestReply);
         UART7Send(buf);
         break;
 
     case MSG_FIELD_ELEMENTS_STATUS_REQ:
-        usprintf(buf, "PDI: 0x010C FieldElemStatusReq, seq=%u\r\n",
-                 rx->fieldElemStatusReq.seqNumber);
+        usprintf(buf, "PDI: 0x010C FieldElemStatusReq, seq=%u\r\n", rx->fieldElemStatusReq.seqNumber);
         UART7Send(buf);
         break;
 
     case MSG_FIELD_ELEMENTS_STATUS:
-        usprintf(buf, "PDI: 0x010D FieldElemStatus, totalElems=%u, dataLen=%lu\r\n",
-                 rx->fieldElemStatus.totalFieldElements);
+        usprintf(buf, "PDI: 0x010D FieldElemStatus, totalElems=%u, dataLen=%lu\r\n", rx->fieldElemStatus.totalFieldElements);
         UART7Send(buf);
         break;
 
     case MSG_TRAIN_HANDOVER_CANCEL_ACK:
-        usprintf(buf, "PDI: 0x010E TrainHandoverCancelAck, onboardId=%lu\r\n",
-                 (unsigned long)rx->trainHandoverCancelAck.onboardKavachId);
+        usprintf(buf, "PDI: 0x010E TrainHandoverCancelAck, onboardId=%lu\r\n", (unsigned long)rx->trainHandoverCancelAck.onboardKavachId);
         UART7Send(buf);
         break;
 
@@ -428,114 +445,74 @@ void uart7_init(void)
 
     GPIOPinConfigure(GPIO_PC4_U7RX);
     GPIOPinConfigure(GPIO_PC5_U7TX);
-
     GPIOPinTypeUART(GPIO_PORTC_BASE, GPIO_PIN_4 | GPIO_PIN_5);
 
-    UARTConfigSetExpClk(UART7_BASE, g_ui32SysClock, 115200,
-                        (UART_CONFIG_WLEN_8 |
-                                UART_CONFIG_STOP_ONE |
-                                UART_CONFIG_PAR_NONE));
+    UARTConfigSetExpClk(UART7_BASE, g_ui32SysClock, 115200, (UART_CONFIG_WLEN_8 | UART_CONFIG_STOP_ONE | UART_CONFIG_PAR_NONE));
 }
 
 void PDI_InitMessages(void)
 {
     // PDI Version Check Command (0x0101)
-
     memset(&PDI_Message.versionCheckCmd, 0, sizeof(PDI_Message.versionCheckCmd));
 
     PDI_Message.versionCheckCmd.hdr.specificProtocol = 0xF0;
     PDI_Message.versionCheckCmd.hdr.messageType = MSG_CMD_PDI_VERSION_CHECK;
 
-    memcpy(PDI_Message.versionCheckCmd.hdr.senderId,
-           "IN486__STCAS37##0005",
-           PDI_SENDER_ID_LEN);
-
-    memcpy(PDI_Message.versionCheckCmd.hdr.receiverId,
-           "IN497__STCAS18##0008",
-           PDI_RECEIVER_ID_LEN);
+    memcpy(PDI_Message.versionCheckCmd.hdr.senderId, "IN486__STCAS37##0005", PDI_SENDER_ID_LEN);
+    memcpy(PDI_Message.versionCheckCmd.hdr.receiverId, "IN497__STCAS18##0008", PDI_RECEIVER_ID_LEN);
 
     PDI_Message.versionCheckCmd.hdr.messageLength = 0x0200;
-
     PDI_Message.versionCheckCmd.pdiVersionPrimary = 0x02;
     PDI_Message.versionCheckCmd.primaryRandomNumberRp = 0x1234;
 
     // PDI_VERSION_CHECK_MESSAGE
-
     memset(& PDI_Message.versionCheck,0,sizeof( PDI_Message.versionCheck));
 
     PDI_Message.versionCheck.hdr.specificProtocol      = 0xF0;
     PDI_Message.versionCheck.hdr.messageType   = MSG_PDI_VERSION_CHECK;
 
-    memcpy(PDI_Message.versionCheck.hdr.senderId,
-           "IN409__STCAS88##0015",
-           PDI_SENDER_ID_LEN);
-
-    memcpy(PDI_Message.versionCheck.hdr.receiverId,
-           "IN123__STCAS93##0018",
-           PDI_RECEIVER_ID_LEN);
+    memcpy(PDI_Message.versionCheck.hdr.senderId, "IN409__STCAS88##0015", PDI_SENDER_ID_LEN);
+    memcpy(PDI_Message.versionCheck.hdr.receiverId, "IN123__STCAS93##0018", PDI_RECEIVER_ID_LEN);
 
     PDI_Message.versionCheck.hdr.messageLength = 0x0200;
     PDI_Message.versionCheck.pdiVersionSecondary = 0x02;
     PDI_Message.versionCheck.secondaryRandomNumberRs  = 0x2319;
 
-    memcpy(PDI_Message.versionCheck.macCode,
-           "1234",
-           PDI_MAC_CODE_LEN);
+    memcpy(PDI_Message.versionCheck.macCode, "1234", PDI_MAC_CODE_LEN);
 
     // Heart-beat (0x0103)
-
     memset(&PDI_Message.heartBeat, 0, sizeof(PDI_Message.heartBeat));
 
     PDI_Message.heartBeat.hdr.specificProtocol = 0xF0;
     PDI_Message.heartBeat.hdr.messageType = MSG_HEART_BEAT;
 
-    memcpy(PDI_Message.heartBeat.hdr.senderId,
-           "IN486__STCAS37##0005",
-           PDI_SENDER_ID_LEN);
-
-    memcpy(PDI_Message.heartBeat.hdr.receiverId,
-           "IN497__STCAS18##0008",
-           PDI_RECEIVER_ID_LEN);
+    memcpy(PDI_Message.heartBeat.hdr.senderId, "IN486__STCAS37##0005", PDI_SENDER_ID_LEN);
+    memcpy(PDI_Message.heartBeat.hdr.receiverId, "IN497__STCAS18##0008", PDI_RECEIVER_ID_LEN);
 
     PDI_Message.heartBeat.hdr.messageLength = 0x0200;
-
     PDI_Message.heartBeat.frameNumber = 0x010203;
     PDI_Message.heartBeat.seqNumber = 0x0102;
 
-    memcpy(PDI_Message.heartBeat.macCode,
-           "1234",
-           PDI_MAC_CODE_LEN);
+    memcpy(PDI_Message.heartBeat.macCode, "1234", PDI_MAC_CODE_LEN);
 
     // Train Hand-over Request (0x0104)
-
     memset(&PDI_Message.trainHandoverReq, 0, sizeof(PDI_Message.trainHandoverReq));
 
     PDI_Message.trainHandoverReq.hdr.specificProtocol = 0xF0;
     PDI_Message.trainHandoverReq.hdr.messageType = MSG_TRAIN_HANDOVER_REQUEST;
 
-    memcpy(PDI_Message.trainHandoverReq.hdr.senderId,
-           "RADHA__STCAS37##0005",
-           PDI_SENDER_ID_LEN);
-
-    memcpy(PDI_Message.trainHandoverReq.hdr.receiverId,
-           "KISHAN_STCAS18##0008",
-           PDI_RECEIVER_ID_LEN);
+    memcpy(PDI_Message.trainHandoverReq.hdr.senderId, "RADHA__STCAS37##0005", PDI_SENDER_ID_LEN);
+    memcpy(PDI_Message.trainHandoverReq.hdr.receiverId, "KISHAN_STCAS18##0008", PDI_RECEIVER_ID_LEN);
 
     PDI_Message.trainHandoverReq.hdr.messageLength = 0x0200;
-
     PDI_Message.trainHandoverReq.frameNumber = 0x010205;
     PDI_Message.trainHandoverReq.seqNumber = 0x0109;
     PDI_Message.trainHandoverReq.borderRfidTag = 0xA1B1;
     PDI_Message.trainHandoverReq.maFromBorderTagSections = 0x05;
     PDI_Message.trainHandoverReq.distToBorderTag = 0x0486;
 
-    memcpy(PDI_Message.trainHandoverReq.locoToStationPacket,
-           "RADHAKISHANSHARMA1234",
-           PDI_LOCO_TO_STN_PKT_LEN);
-
-    memcpy(PDI_Message.trainHandoverReq.macCode,
-           "1234",
-           PDI_MAC_CODE_LEN);
+    memcpy(PDI_Message.trainHandoverReq.locoToStationPacket, "RADHAKISHANSHARMA1234", PDI_LOCO_TO_STN_PKT_LEN);
+    memcpy(PDI_Message.trainHandoverReq.macCode, "1234", PDI_MAC_CODE_LEN);
 
     // Train RRI (0x0105)
     memset(&PDI_Message.trainRRI, 0, sizeof(PDI_Message.trainRRI));
@@ -825,13 +802,188 @@ void PDI_InitMessages(void)
     memcpy(PDI_Message.trainHandoverCancelAck.macCode, "1234", PDI_MAC_CODE_LEN);
 }
 
+
+void NMS_CAN_ProcessFrame(uint8_t *data)
+{
+    uint8_t pkt_type;
+    uint8_t seq_total;
+    uint8_t seq_index;
+    uint16_t offset;
+    uint8_t i;
+
+    /* Byte 0:
+     * Bits 3:0 = PKT_TYPE
+     * Bits 7:4 = SEQ_TOTAL[3:0] */
+    pkt_type = data[0] & 0x0FU;
+
+    /* Byte 1:
+     * Bits 1:0 = SEQ_TOTAL[5:4]
+     * Bits 7:2 = SEQ_INDEX */
+    seq_total = ((data[0] >> 4U) & 0x0FU) | ((data[1] & 0x03U) << 4U);
+    seq_index = (data[1] >> 2U) & 0x3FU;
+
+    /* Check packet type */
+    if(pkt_type != NMS_PKT_TYPE)
+    {
+        return;
+    }
+
+    /* Valid fragment index = 0,1,2, ... 63 */
+    if(seq_total == 0U || seq_index >= NMS_TOTAL_FRAGMENTS)
+    {
+        return;
+    }
+
+    /* Frame 0 starts a new packet */
+    if(seq_index == 0U)
+    {
+        NMS_received_mask = 0U;
+        NMS_rx_active = 1U;
+    }
+
+    /* If packet isn't active, reject frame. */
+    if(!NMS_rx_active)
+    {
+        return;
+    }
+
+    /* Ignore duplicate frame */
+    if(NMS_received_mask & (1ULL << seq_index))
+    {
+        return;
+    }
+
+    /* Determine payload offset:
+     * Frame 0 -> 0
+     * Frame 1 -> 6
+     * Frame 2 -> 12
+     * .... etc*/
+    offset = seq_index * NMS_FRAGMENT_SIZE;
+
+    /* Copy bytes 2-7 */
+    for(i = 0U; i < NMS_FRAGMENT_SIZE; i++)
+    {
+        NMS_payload[offset + i] = data[2U + i];
+    }
+
+    /* Mark fragment received */
+    NMS_received_mask |= (1ULL << seq_index);
+
+    /* Check all three frames */
+    if(NMS_received_mask == ((1ULL << seq_total) - 1))
+    {
+        NMS_rx_active = 0U;
+        NMS_payload_len = (uint16_t)seq_total * NMS_FRAGMENT_SIZE;
+        NMS_packet_count++;
+        NMS_packet_ready = 1U;
+    }
+}
+
+/* ============================================================
+ * CAN RX INTERRUPT HANDLER
+ * ============================================================ */
+
+void CAN0IntHandler(void)
+{
+    uint32_t cause;
+    /*Determine interrupt source */
+    cause = CANIntStatus(CAN0_BASE, CAN_INT_STS_CAUSE);
+
+    /** --------------------------------------------------------
+     * CAN CONTROLLER STATUS INTERRUPT
+     * --------------------------------------------------------*/\
+
+    if(cause == CAN_INT_INTID_STATUS)
+    {
+        volatile uint32_t status;
+        status = CANStatusGet(CAN0_BASE, CAN_STS_CONTROL);
+        /** Store/debug status if required. */
+        (void)status;
+    }
+
+    /** --------------------------------------------------------
+     * SMOCIP MESSAGE OBJECT 21
+     * --------------------------------------------------------*/
+    else if(cause == NMS_CAN_MSG_OBJ)
+    {
+//        tCANMsgObject NMS_CAN_rxMsg;
+        memset(&NMS_CAN_rxMsg, 0, sizeof(NMS_CAN_rxMsg));
+        /** Receive buffer */
+        NMS_CAN_rxMsg.pui8MsgData = NMS_can_rx_data;
+
+        /** Get received CAN message */
+        CANMessageGet(CAN0_BASE, NMS_CAN_MSG_OBJ, &NMS_CAN_rxMsg, true);
+
+        /** Count received CAN frame */
+        NMS_can_frame_count++;
+
+        /** Process SMOCIP frame */
+        NMS_CAN_ProcessFrame(NMS_can_rx_data);
+
+        /** ----------------------------------------------------
+         * RE-ARM MESSAGE OBJECT 21
+         * ----------------------------------------------------
+         * This is important. */
+
+//        NMS_CAN_rxMsg.ui32MsgID = NMS_CAN_ID;
+//        NMS_CAN_rxMsg.ui32MsgIDMask = 0x1FFFFFFFU;
+//        NMS_CAN_rxMsg.ui32Flags = MSG_OBJ_RX_INT_ENABLE | MSG_OBJ_USE_ID_FILTER | MSG_OBJ_EXTENDED_ID;
+//        NMS_CAN_rxMsg.ui32MsgLen = 8U;
+//        NMS_CAN_rxMsg.pui8MsgData = NMS_can_rx_data;
+//        CANMessageSet(CAN0_BASE, NMS_CAN_MSG_OBJ, &NMS_CAN_rxMsg, MSG_OBJ_TYPE_RX);
+    }
+}
+
+void CAN_Init(uint32_t sysClock)
+{
+    /** Enable peripherals   */
+    SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOA);
+    SysCtlPeripheralEnable(SYSCTL_PERIPH_CAN0);
+
+    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOA));
+    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_CAN0));
+
+    /** CAN0:
+     * PA0 = CAN0RX
+     * PA1 = CAN0TX */
+    GPIOPinConfigure(GPIO_PA0_CAN0RX);
+    GPIOPinConfigure(GPIO_PA1_CAN0TX);
+    GPIOPinTypeCAN(GPIO_PORTA_BASE, GPIO_PIN_0 | GPIO_PIN_1);
+
+    /** Initialize CAN */
+    CANInit(CAN0_BASE);
+
+    /** 500 kbps */
+    CANBitRateSet(CAN0_BASE, sysClock, 500000U);
+
+    /** Register CAN0 ISR */
+    CANIntRegister(CAN0_BASE, CAN0IntHandler);
+    CANIntEnable(CAN0_BASE, CAN_INT_MASTER | CAN_INT_ERROR | CAN_INT_STATUS);
+    IntEnable(INT_CAN0);
+
+    /** Enable CAN controller */
+    CANEnable(CAN0_BASE);
+
+    /** Configure Message Object 21
+     * Extended CAN ID = 0x220 */
+
+    NMS_CAN_rxMsg.ui32MsgID = NMS_CAN_ID;
+    NMS_CAN_rxMsg.ui32MsgIDMask = 0x1FFFFFFFU;
+    NMS_CAN_rxMsg.ui32Flags = MSG_OBJ_RX_INT_ENABLE | MSG_OBJ_USE_ID_FILTER | MSG_OBJ_EXTENDED_ID;
+    NMS_CAN_rxMsg.ui32MsgLen = 8U;
+    NMS_CAN_rxMsg.pui8MsgData = NMS_can_rx_data;
+
+    CANMessageSet(CAN0_BASE, NMS_CAN_MSG_OBJ, &NMS_CAN_rxMsg, MSG_OBJ_TYPE_RX);
+}
+
 // Main
 int main(void)
 {
     g_ui32SysClock = SysCtlClockFreqSet((SYSCTL_XTAL_25MHZ | SYSCTL_OSC_MAIN | SYSCTL_USE_PLL | SYSCTL_CFG_VCO_240), 120000000);
     uart7_init();
-    SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOA);
-    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOA));
+    CAN_Init(g_ui32SysClock);
+//    SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOA);
+//    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOA));
 
     // RS485 DE pin (PA5)
     GPIOPinTypeGPIOOutput(GPIO_PORTA_BASE, GPIO_PIN_5);
@@ -886,45 +1038,36 @@ int main(void)
             tcp_client_connect();
         }
 
-//        //  Transmit periodically once connected
-//        if(g_bConnected && pdi_command_message_received == false && versioncheckok == false)
-//        {
-//            PDI_Message.msgType = MSG_CMD_PDI_VERSION_CHECK;
-//
-//            len = BuildPdiMessage(txBuf, &PDI_Message);
-//
-//            TCP_Transmit(txBuf, len);
-//        }
-//
-//        if(g_bConnected && versioncheckok == true )
-//        {
-//            PDI_Message.msgType = MSG_HEART_BEAT;
-//
-//            len = BuildPdiMessage(txBuf, &PDI_Message);
-//
-//            TCP_Transmit(txBuf, len);
-//
-//            heartbeat_ok = true;
-//        }
-//
-//        if(g_bConnected && versioncheckok == true && heartbeat_ok == true && train_taken_over_received == false  )
-//        {
-//            PDI_Message.msgType = MSG_TRAIN_HANDOVER_REQUEST;
-//
-//            len = BuildPdiMessage(txBuf, &PDI_Message);
-//
-//            TCP_Transmit(txBuf, len);
-//            train_taken_over_received  = true;
-//        }
-//
-//        //        if(g_bConnected && versioncheckok == true && heartbeat_ok == true && train_taken_over_received == false  )
-//        //        {
-//        //            PDI_Message.msgType = MSG_TRAIN_HANDOVER_REQUEST;
-//        //
-//        //            len = BuildPdiMessage(txBuf, &PDI_Message);
-//        //
-//        //            TCP_Transmit(txBuf, len);
-//        //        }
+        ////  Transmit periodically once connected
+        //if(g_bConnected && pdi_command_message_received == false && versioncheckok == false)
+        //{
+        //PDI_Message.msgType = MSG_CMD_PDI_VERSION_CHECK;
+        //len = BuildPdiMessage(txBuf, &PDI_Message);
+        //TCP_Transmit(txBuf, len);
+        //}
+        //
+        //if(g_bConnected && versioncheckok == true )
+        //{
+        //PDI_Message.msgType = MSG_HEART_BEAT;
+        //len = BuildPdiMessage(txBuf, &PDI_Message);
+        //TCP_Transmit(txBuf, len);
+        //heartbeat_ok = true;
+        //}
+        //
+        //if(g_bConnected && versioncheckok == true && heartbeat_ok == true && train_taken_over_received == false  )
+        //{
+        //PDI_Message.msgType = MSG_TRAIN_HANDOVER_REQUEST;
+        //len = BuildPdiMessage(txBuf, &PDI_Message);
+        //TCP_Transmit(txBuf, len);
+        //train_taken_over_received  = true;
+        //}
+        //
+        //if(g_bConnected && versioncheckok == true && heartbeat_ok == true && train_taken_over_received == false  )
+        //{
+        //PDI_Message.msgType = MSG_TRAIN_HANDOVER_REQUEST;
+        //len = BuildPdiMessage(txBuf, &PDI_Message);
+        //TCP_Transmit(txBuf, len);
+        //}
 
         delay_ms(2000);
         loopCount++;

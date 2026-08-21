@@ -36,6 +36,8 @@ static void NmiSR(void);
 static void FaultISR(void);
 static void IntDefaultHandler(void);
 
+extern void CAN0IntHandler(void);
+
 //*****************************************************************************
 //
 // External declaration for the reset handler that is to be called when the
@@ -124,7 +126,7 @@ void (* const g_pfnVectors[])(void) =
     IntDefaultHandler,                      // Timer 3 subtimer A
     IntDefaultHandler,                      // Timer 3 subtimer B
     IntDefaultHandler,                      // I2C1 Master and Slave
-    IntDefaultHandler,                      // CAN0
+    CAN0IntHandler,                         // CAN0
     IntDefaultHandler,                      // CAN1
     lwIPEthernetIntHandler,                 // Ethernet
     IntDefaultHandler,                      // Hibernate
