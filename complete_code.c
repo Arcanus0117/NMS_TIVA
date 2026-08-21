@@ -1001,6 +1001,8 @@ int main(void)
         while(1);
     }
 
+    int x;
+
     MAC_Addr[0] = (ui32User0 >>  0) & 0xff;
     MAC_Addr[1] = (ui32User0 >>  8) & 0xff;
     MAC_Addr[2] = (ui32User0 >> 16) & 0xff;
