@@ -41,8 +41,10 @@
 
 #define TCP_PORT     23
 
-#define SYSTICKHZ               100
+//1ms tick
+#define SYSTICKHZ               1000
 #define SYSTICKMS               (1000 / SYSTICKHZ)
+
 #define SYSTICK_INT_PRIORITY    0x80
 #define ETHERNET_INT_PRIORITY   0xC0
 
@@ -52,6 +54,24 @@
 #define NMS_TOTAL_FRAGMENTS    64U
 #define NMS_PAYLOAD_SIZE       384U
 #define NMS_FRAGMENT_SIZE      6U
+
+#define NMS_ACK_MAX_FRAME_SIZE    64U
+#define NMS_ACK_MSG_TYPE          0x1FU
+
+#define NMS_CAN_TX_ID              0x221U
+#define NMS_CAN_TX_MSG_OBJ         22U
+
+uint8_t  NMS_ack_stream_buf[NMS_ACK_MAX_FRAME_SIZE];
+uint16_t NMS_ack_stream_len = 0U;
+uint8_t  NMS_ack_payload[NMS_ACK_MAX_FRAME_SIZE];
+uint16_t NMS_ack_payload_len = 0U;
+
+volatile uint8_t NMS_ack_ready = 0U;
+
+volatile uint16_t NMS_ack_msg_sequence = 0U;
+volatile uint16_t NMS_ack_nms_system_id = 0U;
+volatile uint32_t NMS_ack_kavach_subsystem_id = 0U;
+volatile uint8_t NMS_ack_subsystem_type = 0U;
 
 uint8_t NMS_can_rx_data[8];
 volatile uint8_t NMS_can_frame_count;
@@ -64,6 +84,9 @@ volatile uint64_t NMS_received_mask = 0U;
 volatile uint16_t NMS_payload_len = 0U;
 
 tCANMsgObject NMS_CAN_rxMsg;
+tCANMsgObject txMsg;
+
+uint8_t can_data[8];
 
 uint32_t g_ui32SysClock;
 uint32_t IP_Addr = 0;
@@ -97,20 +120,35 @@ bool train_taken_over_received = 0;
 
 /*extern */struct netif g_sNetIF;
 
-uint16_t CRC16_Modbus(const uint8_t *buf, uint16_t len)
+//volatile uint32_t tick_1ms   = 0U;
+volatile uint32_t tick_5ms   = 0U;
+volatile uint32_t tick_10ms  = 0U;
+volatile uint32_t tick_100ms = 0U;
+volatile uint32_t tick_1sec  = 0U;
+
+volatile uint8_t flag_1ms   = 0U;
+volatile uint8_t flag_5ms   = 0U;
+volatile uint8_t flag_10ms  = 0U;
+volatile uint8_t flag_100ms = 0U;
+volatile uint8_t flag_1sec  = 0U;
+
+err_t NMS_Ack_Recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err);
+
+uint32_t CRC32_CCITT(const uint8_t *data, uint16_t len)
 {
-    uint16_t crc = 0xFFFFU;
+    uint32_t crc = 0xFFFFFFFFU;
     uint16_t i;
     uint8_t j;
 
     for(i = 0U; i < len; i++)
     {
-        crc ^= buf[i];
+        crc ^= data[i];
+
         for(j = 0U; j < 8U; j++)
         {
-            if(crc & 0x0001U)
+            if(crc & 0x00000001U)
             {
-                crc = (crc >> 1U) ^ 0xA001U;
+                crc = (crc >> 1U) ^ 0xEDB88320U;
             }
             else
             {
@@ -118,7 +156,21 @@ uint16_t CRC16_Modbus(const uint8_t *buf, uint16_t len)
             }
         }
     }
-    return crc;
+
+    return crc ^ 0xFFFFFFFFU;
+}
+
+uint32_t ReadBE(const uint8_t *data, uint8_t num_bytes)
+{
+    uint32_t value = 0U;
+    uint8_t i;
+
+    for(i = 0U; i < num_bytes; i++)
+    {
+        value = (value << 8U) | data[i];
+    }
+
+    return value;
 }
 
 //UART7 Tx Function
@@ -134,9 +186,50 @@ void delay_ms(uint32_t ms)
     SysCtlDelay((g_ui32SysClock / 3 / 1000) * ms);
 }
 
+volatile uint32_t lwip_tick = 0U;
+
 void SysTickIntHandler(void)
 {
-    lwIPTimer(SYSTICKMS);
+    /* 1 ms base tick */
+//    lwIPTimer(SYSTICKMS);
+
+    /* 1 ms */
+    flag_1ms = 1U;
+
+    /* 5 ms */
+    if(++tick_5ms >= 5U)
+    {
+        tick_5ms = 0U;
+        flag_5ms = 1U;
+    }
+
+    /* 10 ms */
+    if(++tick_10ms >= 10U)
+    {
+        tick_10ms = 0U;
+        flag_10ms = 1U;
+    }
+
+    /* 100 ms */
+    if(++tick_100ms >= 100U)
+    {
+        tick_100ms = 0U;
+        flag_100ms = 1U;
+    }
+
+    /* 1 second */
+    if(++tick_1sec >= 1000U)
+    {
+        tick_1sec = 0U;
+        flag_1sec = 1U;
+    }
+
+    /* lwIP timer */
+    if(++lwip_tick >= 10U)
+    {
+        lwip_tick = 0U;
+        lwIPTimer(10U);
+    }
 }
 
 void lwIPHostTimerHandler(void)
@@ -192,6 +285,8 @@ static err_t client_connected(void *arg, struct tcp_pcb *pcb, err_t err)
         UART7Send("Connected to peer (TX link up)\r\n");
         g_bConnected  = 1;
         g_bConnecting = 0;
+        /* Receive ACK on same TCP connection */
+        tcp_recv(pcb, NMS_Ack_Recv);
     }
     else
     {
@@ -234,20 +329,32 @@ static void tcp_client_connect(void)
 }
 
 //Transmission Code
-void TCP_Transmit(uint8_t *data, uint16_t len)
+bool TCP_Transmit(uint8_t *data, uint16_t len)
 {
     err_t err;
-
     if(!g_bConnected || g_pClientPCB == NULL)
-        return;
+    {
+        return false;
+    }
 
     err = tcp_write(g_pClientPCB, data, len, TCP_WRITE_FLAG_COPY);
 
-    if(err == ERR_OK)
+    if(err != ERR_OK)
     {
-        tcp_output(g_pClientPCB);
-        UART7Send("TX: Sent\r\n");
+        UART7Send("TX: tcp_write failed\r\n");
+        return false;
     }
+
+    err = tcp_output(g_pClientPCB);
+
+    if(err != ERR_OK)
+    {
+        UART7Send("TX: tcp_output failed\r\n");
+        return false;
+    }
+
+    UART7Send("TX: Sent\r\n");
+    return true;
 }
 
 //Acknowledge
@@ -353,6 +460,187 @@ static void HandleParsedPdiMessage(const PDI_Message_t *rx)
 }
 PDI_Message_t rxMsg;
 PDI_Header_t hdrMsg;
+
+static bool NMS_ProcessAckBytes(const uint8_t *data, uint16_t len)
+{
+    uint16_t msg_len;
+    uint16_t frame_len;
+    uint32_t received_crc;
+    uint32_t calculated_crc;
+
+    /** Append incoming TCP bytes to the stream buffer. */
+    if((NMS_ack_stream_len + len) > NMS_ACK_MAX_FRAME_SIZE)
+    {
+        NMS_ack_stream_len = 0U;
+        return false;
+    }
+
+    memcpy(&NMS_ack_stream_buf[NMS_ack_stream_len], data, len);
+    NMS_ack_stream_len += len;
+
+    /** Need at least:
+     * SOF         = 2 bytes
+     * Message Type= 1 byte
+     * Length      = 2 bytes */
+
+    if(NMS_ack_stream_len < 5U)
+    {
+        return false;
+    }
+
+    /* Wait until SOF is found. Accept BBBB or AAAA as specified for the two channels. */
+
+    if(!(((NMS_ack_stream_buf[0] == 0xAAU) && (NMS_ack_stream_buf[1] == 0xAAU))
+            || ((NMS_ack_stream_buf[0] == 0xBBU) && (NMS_ack_stream_buf[1] == 0xBBU))))
+    {
+        /* Discard one byte and try again */
+        memmove(NMS_ack_stream_buf, &NMS_ack_stream_buf[1], NMS_ack_stream_len - 1U);
+        NMS_ack_stream_len--;
+        return false;
+    }
+
+    /* Check ACK message type. This is the only protocol field we identify; no other ACK fields are parsed. */
+    if(NMS_ack_stream_buf[2] != NMS_ACK_MSG_TYPE)
+    {
+        NMS_ack_stream_len = 0U;
+        return false;
+    }
+
+    /* Message Length is measured from Message Type through CRC inclusive. */
+    msg_len = (uint16_t)ReadBE(&NMS_ack_stream_buf[3], 2U);
+
+    /* Minimum valid message: Message Type + Length + Sequence + System ID + Subsystem ID + Subsystem Type + CRC */
+    if(msg_len < 15U)
+    {
+        NMS_ack_stream_len = 0U;
+        return false;
+    }
+
+    /* Complete frame: SOF + Message Length */
+    frame_len = 2U + msg_len;
+
+    if(frame_len > NMS_ACK_MAX_FRAME_SIZE)
+    {
+        NMS_ack_stream_len = 0U;
+        return false;
+    }
+
+    /* TCP may deliver only part of the ACK. */
+    if(NMS_ack_stream_len < frame_len)
+    {
+        return false;
+    }
+
+    /* CRC occupies the last 4 bytes. */
+    received_crc = ReadBE(&NMS_ack_stream_buf[frame_len - 4U], 4U);
+
+    /* CRC excludes SOF. Start at Message Type [offset 2]. End immediately before CRC. */
+    calculated_crc = CRC32_CCITT(&NMS_ack_stream_buf[2], msg_len - 4U);
+
+    if(received_crc != calculated_crc)
+    {
+        UART7Send("NMS ACK: CRC ERROR\r\n");
+        NMS_ack_stream_len = 0U;
+        return false;
+    }
+
+    UART7Send("NMS ACK: CRC OK\r\n");
+
+    /* Copy everything EXCEPT the 4-byte CRC.
+     * Result:
+     *   SOF
+     *   Message Type
+     *   Message Length
+     *   Message Sequence
+     *   NMS System ID
+     *   KAVACH Subsystem ID
+     *   KAVACH Subsystem Type */
+    NMS_ack_payload_len = frame_len - 4U;
+
+    memcpy(NMS_ack_payload, NMS_ack_stream_buf, NMS_ack_payload_len);
+
+    /* Mark ACK ready for CAN transmission. */
+    NMS_ack_ready = 1U;
+
+    /* Clear processed frame. */
+    if(NMS_ack_stream_len > frame_len)
+    {
+        memmove(NMS_ack_stream_buf, &NMS_ack_stream_buf[frame_len], NMS_ack_stream_len - frame_len);
+        NMS_ack_stream_len -= frame_len;
+    }
+    else
+    {
+        NMS_ack_stream_len = 0U;
+    }
+
+    return true;
+}
+
+static bool NMS_SendAckOverCAN(const uint8_t *payload, uint16_t payload_len)
+{
+    uint8_t total_fragments;
+    uint8_t seq_index;
+    uint16_t offset;
+    uint8_t data_len;
+
+    if(payload_len == 0U)
+    {
+        return false;
+    }
+
+    total_fragments = (uint8_t)((payload_len + NMS_FRAGMENT_SIZE - 1U) /NMS_FRAGMENT_SIZE);
+    if(total_fragments > 63U)
+    {
+        return false;
+    }
+
+    for(seq_index = 0U; seq_index < total_fragments; seq_index++)
+    {
+        memset(can_data, 0, sizeof(can_data));
+        can_data[0] = (uint8_t)((NMS_PKT_TYPE & 0x0FU) | ((total_fragments & 0x0FU) << 4U));
+        can_data[1] = (uint8_t)(((total_fragments >> 4U) & 0x03U) | ((seq_index & 0x3FU) << 2U));
+        offset = (uint16_t)seq_index * NMS_FRAGMENT_SIZE;
+        data_len = ((payload_len - offset) >= NMS_FRAGMENT_SIZE) ? NMS_FRAGMENT_SIZE : (uint8_t)(payload_len - offset);
+        memcpy(&can_data[2], &payload[offset], data_len);
+
+        /* TX object was configured in CAN_Init(). This call sends the current contents of can_data. */
+        CANMessageSet(CAN0_BASE, NMS_CAN_TX_MSG_OBJ, &txMsg, MSG_OBJ_TYPE_TX);
+    }
+    return true;
+}
+
+err_t NMS_Ack_Recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
+{
+    uint8_t temp_buf[256];
+    uint16_t copy_len;
+
+    LWIP_UNUSED_ARG(arg);
+
+    if(p == NULL)
+    {
+        UART7Send("NMS ACK: Peer disconnected\r\n");
+        g_pClientPCB  = NULL;
+        g_bConnected  = 0U;
+        g_bConnecting = 0U;
+        return ERR_OK;
+    }
+
+    if(err != ERR_OK)
+    {
+        pbuf_free(p);
+        return err;
+    }
+
+    /* Inform TCP that data has been consumed. */
+    tcp_recved(pcb, p->tot_len);
+    copy_len = (p->tot_len > sizeof(temp_buf)) ? sizeof(temp_buf) : (uint16_t)p->tot_len;
+    pbuf_copy_partial(p, temp_buf, copy_len, 0);
+
+    /* CRC-check and strip CRC. */
+    NMS_ProcessAckBytes(temp_buf, copy_len);
+    pbuf_free(p);
+    return ERR_OK;
+}
 
 //Receive Data Function
 static err_t echo_recv(void *arg, struct tcp_pcb *pcb, struct pbuf *p, err_t err)
@@ -536,111 +824,111 @@ void PDI_InitMessages(void)
      * operation, only sub-packets that changed since the last MA are sent
      * (MA every cycle; others only when MA is extended/modified) - this is
      * just test/demo data exercising every type at once. */
-    PDI_RRI_Decoded_t rriTemplate;
-    memset(&rriTemplate, 0, sizeof(rriTemplate));
-    rriTemplate.count = 8;
+//    PDI_RRI_Decoded_t rriTemplate;
+//    memset(&rriTemplate, 0, sizeof(rriTemplate));
+//    rriTemplate.count = 8;
+//
+//    /* 0: Movement Authority */
+//    rriTemplate.subPackets[0].kind = PDI_RRI_DECODED_MA;
+//    PDI_RRI_MovementAuthority_t *ma = &rriTemplate.subPackets[0].u.ma;
+//    ma->frameOffset      = 0x3;
+//    ma->destLocoSos       = 0x0;
+//    ma->trainSectionType  = 0x1;
+//    ma->curSigInfo        = 0x1A2B;
+//    ma->curSigAspect      = 0x0B;
+//    ma->nextSigAspect     = 0x0B;
+//    ma->apprSigDist       = 500;
+//    ma->authorityType     = 0x2;
+//    ma->maWrtSig           = 2000;
+//    ma->reqShortenMa      = 0;
+//    ma->trnLenInfoSts     = 1;
+//    ma->trnLenInfoType    = 0;
+//    ma->refFrameNumTlm    = 12345;
+//    ma->refOffsetIntTlm   = 42;
+//    ma->nextStnComm       = 1;
+//    ma->apprStnIlcIbsId   = 514;
+//
+//    /* 1: Static Speed Profile */
+//    rriTemplate.subPackets[1].kind = PDI_RRI_DECODED_SSP;
+//    PDI_RRI_StaticSpeedProfile_t *ssp = &rriTemplate.subPackets[1].u.ssp;
+//    ssp->entryCount = 2;
+//    ssp->entries[0].distance       = 100;
+//    ssp->entries[0].speedClass     = 0;
+//    ssp->entries[0].speedUniversal = 40;
+//    ssp->entries[1].distance       = 500;
+//    ssp->entries[1].speedClass     = 1;
+//    ssp->entries[1].speedClassA    = 30;
+//    ssp->entries[1].speedClassB    = 25;
+//    ssp->entries[1].speedClassC    = 20;
+//
+//    /* 2: Gradient Profile */
+//    rriTemplate.subPackets[2].kind = PDI_RRI_DECODED_GRAD;
+//    PDI_RRI_GradientProfile_t *grad = &rriTemplate.subPackets[2].u.grad;
+//    grad->entryCount = 2;
+//    grad->entries[0].distance      = 200;
+//    grad->entries[0].gdir          = 1;
+//    grad->entries[0].gradientValue = 5;
+//    grad->entries[1].distance      = 800;
+//    grad->entries[1].gdir          = 0;
+//    grad->entries[1].gradientValue = 3;
+//
+//    /* 3: LC Gate Profile */
+//    rriTemplate.subPackets[3].kind = PDI_RRI_DECODED_LC;
+//    PDI_RRI_LCGateProfile_t *lc = &rriTemplate.subPackets[3].u.lc;
+//    lc->entryCount = 1;
+//    lc->entries[0].distance       = 300;
+//    lc->entries[0].idNumeric       = 45;
+//    lc->entries[0].idAlphaSuffix   = 0;
+//    lc->entries[0].manningType     = 0;
+//    lc->entries[0].lcClass         = 1;
+//    lc->entries[0].autoWhistleEn   = 1;
+//    lc->entries[0].autoWhistleType = 0;
+//
+//    /* 4: Turnout Speed Profile */
+//    rriTemplate.subPackets[4].kind = PDI_RRI_DECODED_TSP;
+//    PDI_RRI_TurnoutSpeedProfile_t *tsp = &rriTemplate.subPackets[4].u.tsp;
+//    tsp->toCount = 1;
+//    tsp->entries[0].speed      = 6;      /* upto 30 kmph */
+//    tsp->entries[0].diffDistTo = 150;
+//    tsp->entries[0].lDist      = 50;
+//
+//    /* 5: Tag Linking Information */
+//    rriTemplate.subPackets[5].kind = PDI_RRI_DECODED_TLI;
+//    PDI_RRI_TagLinkingInfo_t *tli = &rriTemplate.subPackets[5].u.tli;
+//    tli->distDupTag   = 2;
+//    tli->routeRfidCnt = 2;
+//    tli->routeEntries[0].distNxtRfid  = 100;
+//    tli->routeEntries[0].nxtRfidTagId = 55;
+//    tli->routeEntries[0].dupTagDir    = 0;
+//    tli->routeEntries[1].distNxtRfid  = 200;
+//    tli->routeEntries[1].nxtRfidTagId = 56;
+//    tli->routeEntries[1].dupTagDir    = 1;
+//    tli->absLocReset = 0;
+//    tli->adjLineCnt  = 1;
+//    tli->lineTin[0]  = 10;
+//    tli->lineTin[1]  = 20;
+//
+//    /* 6: Track Condition Data */
+//    rriTemplate.subPackets[6].kind = PDI_RRI_DECODED_TCD;
+//    PDI_RRI_TrackConditionData_t *tcd = &rriTemplate.subPackets[6].u.tcd;
+//    tcd->entryCount = 1;
+//    tcd->entries[0].trackCondType = 0x6;   /* Sound horn */
+//    tcd->entries[0].startDist     = 400;
+//    tcd->entries[0].length        = 50;
+//
+//    /* 7: TSR Profile */
+//    rriTemplate.subPackets[7].kind = PDI_RRI_DECODED_TSR;
+//    PDI_RRI_TSRProfile_t *tsr = &rriTemplate.subPackets[7].u.tsr;
+//    tsr->tsrStatus  = 2;   /* latest info */
+//    tsr->entryCount = 1;
+//    tsr->entries[0].tsrId          = 7;
+//    tsr->entries[0].distance       = 600;
+//    tsr->entries[0].length         = 100;
+//    tsr->entries[0].tsrClass       = 0;
+//    tsr->entries[0].universalSpeed = 4;    /* 5*4 = 20 kmph */
+//    tsr->entries[0].whistle        = 1;
 
-    /* 0: Movement Authority */
-    rriTemplate.subPackets[0].kind = PDI_RRI_DECODED_MA;
-    PDI_RRI_MovementAuthority_t *ma = &rriTemplate.subPackets[0].u.ma;
-    ma->frameOffset      = 0x3;
-    ma->destLocoSos       = 0x0;
-    ma->trainSectionType  = 0x1;
-    ma->curSigInfo        = 0x1A2B;
-    ma->curSigAspect      = 0x0B;
-    ma->nextSigAspect     = 0x0B;
-    ma->apprSigDist       = 500;
-    ma->authorityType     = 0x2;
-    ma->maWrtSig           = 2000;
-    ma->reqShortenMa      = 0;
-    ma->trnLenInfoSts     = 1;
-    ma->trnLenInfoType    = 0;
-    ma->refFrameNumTlm    = 12345;
-    ma->refOffsetIntTlm   = 42;
-    ma->nextStnComm       = 1;
-    ma->apprStnIlcIbsId   = 514;
-
-    /* 1: Static Speed Profile */
-    rriTemplate.subPackets[1].kind = PDI_RRI_DECODED_SSP;
-    PDI_RRI_StaticSpeedProfile_t *ssp = &rriTemplate.subPackets[1].u.ssp;
-    ssp->entryCount = 2;
-    ssp->entries[0].distance       = 100;
-    ssp->entries[0].speedClass     = 0;
-    ssp->entries[0].speedUniversal = 40;
-    ssp->entries[1].distance       = 500;
-    ssp->entries[1].speedClass     = 1;
-    ssp->entries[1].speedClassA    = 30;
-    ssp->entries[1].speedClassB    = 25;
-    ssp->entries[1].speedClassC    = 20;
-
-    /* 2: Gradient Profile */
-    rriTemplate.subPackets[2].kind = PDI_RRI_DECODED_GRAD;
-    PDI_RRI_GradientProfile_t *grad = &rriTemplate.subPackets[2].u.grad;
-    grad->entryCount = 2;
-    grad->entries[0].distance      = 200;
-    grad->entries[0].gdir          = 1;
-    grad->entries[0].gradientValue = 5;
-    grad->entries[1].distance      = 800;
-    grad->entries[1].gdir          = 0;
-    grad->entries[1].gradientValue = 3;
-
-    /* 3: LC Gate Profile */
-    rriTemplate.subPackets[3].kind = PDI_RRI_DECODED_LC;
-    PDI_RRI_LCGateProfile_t *lc = &rriTemplate.subPackets[3].u.lc;
-    lc->entryCount = 1;
-    lc->entries[0].distance       = 300;
-    lc->entries[0].idNumeric       = 45;
-    lc->entries[0].idAlphaSuffix   = 0;
-    lc->entries[0].manningType     = 0;
-    lc->entries[0].lcClass         = 1;
-    lc->entries[0].autoWhistleEn   = 1;
-    lc->entries[0].autoWhistleType = 0;
-
-    /* 4: Turnout Speed Profile */
-    rriTemplate.subPackets[4].kind = PDI_RRI_DECODED_TSP;
-    PDI_RRI_TurnoutSpeedProfile_t *tsp = &rriTemplate.subPackets[4].u.tsp;
-    tsp->toCount = 1;
-    tsp->entries[0].speed      = 6;      /* upto 30 kmph */
-    tsp->entries[0].diffDistTo = 150;
-    tsp->entries[0].lDist      = 50;
-
-    /* 5: Tag Linking Information */
-    rriTemplate.subPackets[5].kind = PDI_RRI_DECODED_TLI;
-    PDI_RRI_TagLinkingInfo_t *tli = &rriTemplate.subPackets[5].u.tli;
-    tli->distDupTag   = 2;
-    tli->routeRfidCnt = 2;
-    tli->routeEntries[0].distNxtRfid  = 100;
-    tli->routeEntries[0].nxtRfidTagId = 55;
-    tli->routeEntries[0].dupTagDir    = 0;
-    tli->routeEntries[1].distNxtRfid  = 200;
-    tli->routeEntries[1].nxtRfidTagId = 56;
-    tli->routeEntries[1].dupTagDir    = 1;
-    tli->absLocReset = 0;
-    tli->adjLineCnt  = 1;
-    tli->lineTin[0]  = 10;
-    tli->lineTin[1]  = 20;
-
-    /* 6: Track Condition Data */
-    rriTemplate.subPackets[6].kind = PDI_RRI_DECODED_TCD;
-    PDI_RRI_TrackConditionData_t *tcd = &rriTemplate.subPackets[6].u.tcd;
-    tcd->entryCount = 1;
-    tcd->entries[0].trackCondType = 0x6;   /* Sound horn */
-    tcd->entries[0].startDist     = 400;
-    tcd->entries[0].length        = 50;
-
-    /* 7: TSR Profile */
-    rriTemplate.subPackets[7].kind = PDI_RRI_DECODED_TSR;
-    PDI_RRI_TSRProfile_t *tsr = &rriTemplate.subPackets[7].u.tsr;
-    tsr->tsrStatus  = 2;   /* latest info */
-    tsr->entryCount = 1;
-    tsr->entries[0].tsrId          = 7;
-    tsr->entries[0].distance       = 600;
-    tsr->entries[0].length         = 100;
-    tsr->entries[0].tsrClass       = 0;
-    tsr->entries[0].universalSpeed = 4;    /* 5*4 = 20 kmph */
-    tsr->entries[0].whistle        = 1;
-
-    PDI_Message.trainRRI.payloadLen = PDI_BuildRriPayload(PDI_Message.trainRRI.payload, PDI_RRI_MAX_PAYLOAD, &rriTemplate);
+//    PDI_Message.trainRRI.payloadLen = PDI_BuildRriPayload(PDI_Message.trainRRI.payload, PDI_RRI_MAX_PAYLOAD, &rriTemplate);
 
     memcpy(PDI_Message.trainRRI.macCode, "1234", PDI_MAC_CODE_LEN);
 
@@ -829,7 +1117,7 @@ void NMS_CAN_ProcessFrame(uint8_t *data)
     }
 
     /* Valid fragment index = 0,1,2, ... 63 */
-    if(seq_total == 0U || seq_index >= NMS_TOTAL_FRAGMENTS)
+    if((seq_total == 0U) || (seq_index >= NMS_TOTAL_FRAGMENTS) || (seq_index >= seq_total))
     {
         return;
     }
@@ -893,45 +1181,35 @@ void CAN0IntHandler(void)
      * CAN CONTROLLER STATUS INTERRUPT
      * --------------------------------------------------------*/\
 
-    if(cause == CAN_INT_INTID_STATUS)
-    {
-        volatile uint32_t status;
-        status = CANStatusGet(CAN0_BASE, CAN_STS_CONTROL);
-        /** Store/debug status if required. */
-        (void)status;
-    }
+     if(cause == CAN_INT_INTID_STATUS)
+     {
+         volatile uint32_t status;
+         status = CANStatusGet(CAN0_BASE, CAN_STS_CONTROL);
+         /** Store/debug status if required. */
+         (void)status;
+     }
 
-    /** --------------------------------------------------------
-     * SMOCIP MESSAGE OBJECT 21
-     * --------------------------------------------------------*/
-    else if(cause == NMS_CAN_MSG_OBJ)
-    {
-//        tCANMsgObject NMS_CAN_rxMsg;
-        memset(&NMS_CAN_rxMsg, 0, sizeof(NMS_CAN_rxMsg));
-        /** Receive buffer */
-        NMS_CAN_rxMsg.pui8MsgData = NMS_can_rx_data;
+     /** --------------------------------------------------------
+      * SMOCIP MESSAGE OBJECT 21
+      * --------------------------------------------------------*/
+     else if(cause == NMS_CAN_MSG_OBJ)
+     {
+         //        tCANMsgObject NMS_CAN_rxMsg;
+         memset(&NMS_CAN_rxMsg, 0, sizeof(NMS_CAN_rxMsg));
+         /** Receive buffer */
+         NMS_CAN_rxMsg.pui8MsgData = NMS_can_rx_data;
 
-        /** Get received CAN message */
-        CANMessageGet(CAN0_BASE, NMS_CAN_MSG_OBJ, &NMS_CAN_rxMsg, true);
+         /** Get received CAN message */
+         CANMessageGet(CAN0_BASE, NMS_CAN_MSG_OBJ, &NMS_CAN_rxMsg, true);
 
-        /** Count received CAN frame */
-        NMS_can_frame_count++;
+         /** Count received CAN frame */
+         NMS_can_frame_count++;
 
-        /** Process SMOCIP frame */
-        NMS_CAN_ProcessFrame(NMS_can_rx_data);
+         /** Process SMOCIP frame */
+         NMS_CAN_ProcessFrame(NMS_can_rx_data);
 
-        /** ----------------------------------------------------
-         * RE-ARM MESSAGE OBJECT 21
-         * ----------------------------------------------------
-         * This is important. */
-
-//        NMS_CAN_rxMsg.ui32MsgID = NMS_CAN_ID;
-//        NMS_CAN_rxMsg.ui32MsgIDMask = 0x1FFFFFFFU;
-//        NMS_CAN_rxMsg.ui32Flags = MSG_OBJ_RX_INT_ENABLE | MSG_OBJ_USE_ID_FILTER | MSG_OBJ_EXTENDED_ID;
-//        NMS_CAN_rxMsg.ui32MsgLen = 8U;
-//        NMS_CAN_rxMsg.pui8MsgData = NMS_can_rx_data;
-//        CANMessageSet(CAN0_BASE, NMS_CAN_MSG_OBJ, &NMS_CAN_rxMsg, MSG_OBJ_TYPE_RX);
-    }
+         CANIntClear(CAN0_BASE, NMS_CAN_MSG_OBJ);
+     }
 }
 
 void CAN_Init(uint32_t sysClock)
@@ -974,6 +1252,14 @@ void CAN_Init(uint32_t sysClock)
     NMS_CAN_rxMsg.pui8MsgData = NMS_can_rx_data;
 
     CANMessageSet(CAN0_BASE, NMS_CAN_MSG_OBJ, &NMS_CAN_rxMsg, MSG_OBJ_TYPE_RX);
+
+    txMsg.ui32MsgID = NMS_CAN_TX_ID;       /* Example CAN TX ID */
+    txMsg.ui32MsgIDMask = 0U;
+    txMsg.ui32Flags = MSG_OBJ_EXTENDED_ID;
+    txMsg.ui32MsgLen = 8U;
+    txMsg.pui8MsgData = can_data;
+
+    CANMessageSet(CAN0_BASE, NMS_CAN_TX_MSG_OBJ, &txMsg, MSG_OBJ_TYPE_TX);
 }
 
 // Main
@@ -982,8 +1268,8 @@ int main(void)
     g_ui32SysClock = SysCtlClockFreqSet((SYSCTL_XTAL_25MHZ | SYSCTL_OSC_MAIN | SYSCTL_USE_PLL | SYSCTL_CFG_VCO_240), 120000000);
     uart7_init();
     CAN_Init(g_ui32SysClock);
-//    SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOA);
-//    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOA));
+    //    SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOA);
+    //    while(!SysCtlPeripheralReady(SYSCTL_PERIPH_GPIOA));
 
     // RS485 DE pin (PA5)
     GPIOPinTypeGPIOOutput(GPIO_PORTA_BASE, GPIO_PIN_5);
@@ -1028,14 +1314,91 @@ int main(void)
     MAP_IntPrioritySet(INT_EMAC0,     ETHERNET_INT_PRIORITY);
     MAP_IntPrioritySet(FAULT_SYSTICK, SYSTICK_INT_PRIORITY);
 
-    uint32_t loopCount = 0;
+    //    uint32_t loopCount = 0;
     PDI_InitMessages();
     while(1)
     {
-        // Retry the outbound (TX) connection if it's down
-        if(!g_bConnected && !g_bConnecting)
+        /* --------------------------------------------------
+         * 1 ms TASK
+         * -------------------------------------------------- */
+        if(flag_1ms)
         {
-            tcp_client_connect();
+            flag_1ms = 0U;
+            /* Very fast periodic processing */
+        }
+
+        /* --------------------------------------------------
+         * 5 ms TASK
+         * -------------------------------------------------- */
+        if(flag_5ms)
+        {
+            flag_5ms = 0U;
+            // Retry the outbound (TX) connection if it's down
+            if(!g_bConnected && !g_bConnecting)
+            {
+                tcp_client_connect();
+            }
+            /* 5 ms processing */
+        }
+
+        /* --------------------------------------------------
+         * 10 ms TASK
+         * -------------------------------------------------- */
+        if(flag_10ms)
+        {
+            flag_10ms = 0U;
+            if(NMS_packet_ready && g_bConnected)
+            {
+                uint16_t txLen;
+                uint32_t crc;
+
+                /* Copy assembled CAN payload */
+                txLen = NMS_payload_len;
+                memcpy(txBuf, (const void *)NMS_payload, txLen);
+
+                /* Calculate CRC over payload */
+                crc = CRC32_CCITT(txBuf, txLen);
+
+                /* Append CRC - MSB first */
+                txBuf[txLen + 0U] = (uint8_t)((crc >> 24U) & 0xFFU);
+                txBuf[txLen + 1U] = (uint8_t)((crc >> 16U) & 0xFFU);
+                txBuf[txLen + 2U] = (uint8_t)((crc >> 8U) & 0xFFU);
+                txBuf[txLen + 3U] = (uint8_t)(crc & 0xFFU);
+
+                /* Total Ethernet payload = CAN payload + 4 CRC bytes */
+                txLen += 4U;
+                if(TCP_Transmit(txBuf, txLen))
+                {
+                    NMS_packet_ready = 0U;
+                }
+            }
+
+            if(NMS_ack_ready)
+            {
+                if(NMS_SendAckOverCAN(NMS_ack_payload, NMS_ack_payload_len))
+                {
+                    NMS_ack_ready = 0U;
+                }
+            }
+            /* 10 ms processing */
+        }
+
+        /* --------------------------------------------------
+         * 100 ms TASK
+         * -------------------------------------------------- */
+        if(flag_100ms)
+        {
+            flag_100ms = 0U;
+            /* 100 ms processing */
+        }
+
+        /* --------------------------------------------------
+         * 1 SECOND TASK
+         * -------------------------------------------------- */
+        if(flag_1sec)
+        {
+            flag_1sec = 0U;
+            /* 1 second processing */
         }
 
         ////  Transmit periodically once connected
@@ -1069,7 +1432,5 @@ int main(void)
         //TCP_Transmit(txBuf, len);
         //}
 
-        delay_ms(2000);
-        loopCount++;
     }
 }
